@@ -2441,3 +2441,33 @@ test('staging review behavior 7: every review-area string has zh and en copy', (
     assert.ok(zhKeys.includes(key), `stagingReview.${key} is used but missing from the locales`);
   }
 });
+
+test('staging review panel shows the real staging deadline even though the candidate list returns null', async () => {
+  // Real-environment finding: GET /knowledge (the candidate list) returns stagingDeadline null for
+  // every entry, while the queue and GET /knowledge/:id return the real value. A list-derived null is
+  // therefore "unknown", never "no deadline"; the panel resolves it from the detail endpoint.
+  const { stagingDeadlineFromDetail, stagingReviewSubjectFromEntry, stagingReviewSubjectFromQueueItem } =
+    await importTranspiled('src/api/stagingReview.ts');
+  const listEntry = {
+    id: 'k1', title: 'T', lifecycle: 'staging', whenClause: '', doClause: '', dontClause: '', coreCode: '',
+    language: 'ts', reasoning: { sources: [] }, stagingDeadline: null, stats: {},
+  };
+  assert.equal(stagingReviewSubjectFromEntry(listEntry).stagingDeadline, null, 'list null stays unknown');
+  assert.equal(stagingDeadlineFromDetail({ stagingDeadline: 1814313600000 }), 1814313600000);
+  assert.equal(stagingDeadlineFromDetail({ stagingDeadline: null }), 0, 'only the detail null means no deadline');
+  assert.equal(
+    stagingReviewSubjectFromQueueItem({ id: 'k1', title: 'T', whenClause: '', doClause: '', dontClause: '', coreCode: '', sources: [], stagingDeadline: 1814313600000 }).stagingDeadline,
+    1814313600000,
+  );
+
+  const panel = read('src/components/Views/StagingReviewPanel.tsx');
+  const hook = panel.slice(panel.indexOf('function useStagingDeadline'), panel.indexOf('/* ── 复核面板 ── */'));
+  assert.match(hook, /if \(known !== null\)/);
+  assert.match(hook, /api\.knowledgeGet\(id\)/);
+  assert.match(hook, /stagingDeadlineFromDetail\(entry\)/);
+  assert.match(panel, /deadline\.state\.status === 'loading' && t\('stagingReview\.deadlineLoading'\)/);
+  assert.match(panel, /deadline\.state\.status === 'ok' && \(formatTimestamp\(deadline\.state\.value\) \|\| t\('stagingReview\.noDeadline'\)\)/);
+  assert.match(panel, /deadline\.state\.status === 'failed'[\s\S]{0,200}t\('stagingReview\.deadlineFailed'\)/);
+  const candidates = read('src/components/Views/CandidatesView.tsx');
+  assert.match(candidates, /stagingDeadline: entrySubject\.stagingDeadline \?\? queueItem\?\.stagingDeadline \?\? null/);
+});

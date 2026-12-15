@@ -936,8 +936,10 @@ const CandidatesView: React.FC<CandidatesViewProps> = ({
         const queueItem = reviewQueue.status === 'ok' ? reviewQueue.items.find(item => item.id === expandedId) ?? null : null;
         const cand = known?.entry ?? null;
         const drawerTarget = known?.targetName ?? null;
-        const reviewSubject: StagingReviewSubject | null = cand
-          ? reviewSubjectOf(cand)
+        // 列表条目的截止时间不可信（列表接口返回 null）：有队列条目时用队列的真实值，否则交给面板读详情。
+        const entrySubject = cand ? reviewSubjectOf(cand) : null;
+        const reviewSubject: StagingReviewSubject | null = entrySubject
+          ? { ...entrySubject, stagingDeadline: entrySubject.stagingDeadline ?? queueItem?.stagingDeadline ?? null }
           : queueItem ? stagingReviewSubjectFromQueueItem(queueItem) : null;
         if (!reviewSubject) return null;
         const showReviewPanel = reviewSubject.lifecycle === 'staging' || reviewSubject.verdict !== null;

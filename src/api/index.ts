@@ -90,6 +90,7 @@ export {
   normalizeStagingReviewQueueResponse,
   normalizeStagingReviewVerdict,
   parseSourceRef,
+  stagingDeadlineFromDetail,
   stagingReviewNotesLength,
   stagingReviewStatusOf,
   stagingReviewSubjectFromEntry,

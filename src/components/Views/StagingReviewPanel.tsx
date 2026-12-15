@@ -6,6 +6,7 @@ import api, {
   canSubmitStagingReview,
   isStagingReviewNotesWithinLimit,
   parseSourceRef,
+  stagingDeadlineFromDetail,
   stagingReviewNotesLength,
   stagingReviewStatusOf,
   stagingReviewVerdictOf,
@@ -167,6 +168,48 @@ const SourceRefView: React.FC<{ location: SourceRefLocation; t: Translate }> = (
   );
 };
 
+/* ── 暂存截止时间 ──
+ * 来源可信时（队列条目或详情）直接用；来自候选列表的条目给的是 null（列表接口不返回真实值），
+ * 这时读一次详情 GET /knowledge/:id。读取中和读取失败都单独显示，绝不显示成“无截止时间”；
+ * “无截止时间”只用于详情确认没有截止时间（0 / null）的条目。
+ */
+type DeadlineState =
+  | { status: 'loading' }
+  | { status: 'ok'; value: number }
+  | { status: 'failed'; message: string };
+
+function useStagingDeadline(id: string, known: number | null): { state: DeadlineState; retry: () => void } {
+  const [state, setState] = useState<DeadlineState>(known === null ? { status: 'loading' } : { status: 'ok', value: known });
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    if (known !== null) {
+      setState({ status: 'ok', value: known });
+      return;
+    }
+    let cancelled = false;
+    setState({ status: 'loading' });
+    api.knowledgeGet(id).then(
+      (entry) => {
+        if (!cancelled) {
+          setState({ status: 'ok', value: stagingDeadlineFromDetail(entry) });
+        }
+      },
+      (err: unknown) => {
+        console.warn('[stagingReview] staging deadline detail read failed', { id, err });
+        if (!cancelled) {
+          setState({ status: 'failed', message: err instanceof Error ? err.message : '' });
+        }
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [id, known, attempt]);
+
+  return { state, retry: () => setAttempt((value) => value + 1) };
+}
+
 /* ── 复核面板 ── */
 
 interface StagingReviewPanelProps {
@@ -206,6 +249,7 @@ const StagingReviewPanel: React.FC<StagingReviewPanelProps> = ({ subject, onReco
   const notesWithinLimit = isStagingReviewNotesWithinLimit(notes);
   const canSubmit = canSubmitStagingReview({ lifecycle: subject.lifecycle, outcome, notes, submitting });
   const locations = subject.sources.map(parseSourceRef);
+  const deadline = useStagingDeadline(subject.id, subject.stagingDeadline);
 
   const handleSubmit = async () => {
     // 二次防线：按钮已按同一条件禁用；这里保证超长备注不会被提交后静默截短。
@@ -259,8 +303,20 @@ const StagingReviewPanel: React.FC<StagingReviewPanelProps> = ({ subject, onReco
         <ClipboardCheck size={14} className="text-blue-600 dark:text-blue-400" />
         <h3 className="text-sm font-bold text-[var(--fg-primary)]">{t('stagingReview.panelTitle')}</h3>
         {status && <StagingReviewStatusBadge status={status} />}
-        <span className="text-[11px] text-[var(--fg-muted)]" data-staging-review-deadline={subject.stagingDeadline || 0}>
-          {t('stagingReview.deadline')}：{formatTimestamp(subject.stagingDeadline) || t('stagingReview.noDeadline')}
+        <span
+          className="text-[11px] text-[var(--fg-muted)]"
+          data-staging-review-deadline={deadline.state.status === 'ok' ? deadline.state.value : deadline.state.status}
+        >
+          {t('stagingReview.deadline')}：
+          {deadline.state.status === 'loading' && t('stagingReview.deadlineLoading')}
+          {deadline.state.status === 'ok' && (formatTimestamp(deadline.state.value) || t('stagingReview.noDeadline'))}
+          {deadline.state.status === 'failed' && (
+            <span role="alert" className="text-red-700 dark:text-red-400">
+              {t('stagingReview.deadlineFailed')}
+              {' '}
+              <button type="button" onClick={deadline.retry} className="underline font-bold">{t('stagingReview.retry')}</button>
+            </span>
+          )}
         </span>
       </div>
 

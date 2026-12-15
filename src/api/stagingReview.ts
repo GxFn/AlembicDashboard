@@ -72,8 +72,13 @@ export interface StagingReviewSubject {
   coreCode: string;
   language: string;
   sources: string[];
-  /** 0 表示没有截止时间。 */
-  stagingDeadline: number;
+  /**
+   * 暂存截止时间（毫秒）。0 表示确实没有截止时间；null 表示当前来源给不出可信值，
+   * 面板必须再读条目详情 GET /knowledge/:id 才能显示。
+   * 实测：候选列表接口 GET /knowledge 对每个条目都返回 stagingDeadline 为 null，
+   * 而复核队列与详情接口返回真实值，所以来自列表条目的 null 只能当作“未知”。
+   */
+  stagingDeadline: number | null;
   verdict: StagingReviewVerdict | null;
 }
 
@@ -221,9 +226,21 @@ export function stagingReviewSubjectFromEntry(entry: KnowledgeEntry): StagingRev
     coreCode: stringOf(entry.coreCode),
     language: stringOf(entry.language),
     sources: stringList(entry.reasoning?.sources),
-    stagingDeadline: finiteNumberOf(entry.stagingDeadline),
+    // 列表条目的 null 不代表“没有截止时间”，保留为未知，由面板读详情确定。
+    stagingDeadline: typeof entry.stagingDeadline === 'number' && Number.isFinite(entry.stagingDeadline)
+      ? entry.stagingDeadline
+      : null,
     verdict: stagingReviewVerdictOf(entry),
   };
+}
+
+/**
+ * 从条目详情接口（GET /knowledge/:id）读取的截止时间：详情返回的是真实值，
+ * 此处的 null / 缺失才表示确实没有截止时间，统一为 0。
+ */
+export function stagingDeadlineFromDetail(entry: Pick<KnowledgeEntry, 'stagingDeadline'> | null | undefined): number {
+  const value = entry?.stagingDeadline;
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0;
 }
 
 /** 队列条目一定处于 staging 且尚无结论。 */

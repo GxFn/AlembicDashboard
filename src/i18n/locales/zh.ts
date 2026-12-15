@@ -377,6 +377,8 @@ export const zh = {
     effectNote: '结论不会立即改变条目的生命周期，要到暂存截止时间才生效：不通过的退回待审核，通过的照常晋级。',
     deadline: '暂存截止',
     noDeadline: '无截止时间',
+    deadlineLoading: '读取中…',
+    deadlineFailed: '截止时间读取失败',
     whenClause: '何时适用',
     doClause: '应当做',
     dontClause: '不应做',

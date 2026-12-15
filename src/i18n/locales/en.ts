@@ -379,6 +379,8 @@ export const en: DeepString<typeof zh> = {
     effectNote: 'A verdict does not change the entry lifecycle right away. It takes effect at the staging deadline: a failed entry goes back to pending, a passed entry is promoted as usual.',
     deadline: 'Staging deadline',
     noDeadline: 'No deadline',
+    deadlineLoading: 'Loading…',
+    deadlineFailed: 'Could not load the deadline',
     whenClause: 'When it applies',
     doClause: 'Do',
     dontClause: "Don't",

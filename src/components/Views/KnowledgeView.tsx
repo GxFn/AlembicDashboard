@@ -12,6 +12,7 @@ import type {
   KnowledgeEntry, KnowledgeLifecycle, KnowledgeKind,
 } from '../../types';
 import api from '../../api';
+import { isQuickPublishCandidate } from '../../api/knowledge';
 import { notify } from '../../utils/notification';
 import { getErrorMessage } from '../../utils/error';
 import { formatSourceLabel } from '../../utils/SourceLabels';
@@ -293,6 +294,17 @@ const KnowledgeView: React.FC<KnowledgeViewProps> = ({ onRefresh, idTitleMap: id
   const PUBLISHABLE_STATES = ['pending', 'staging'];
 
   // ── 批量操作 ──
+  const showPublicationResult = (result: Awaited<ReturnType<typeof api.knowledgeBatchPublish>>) => {
+    const uncertain = result.unknownCount > 0 || result.unsubmittedCount > 0;
+    notify(t(uncertain ? 'knowledge.batchPublishUncertain' : 'knowledge.batchPublishResult', {
+      success: result.successCount, fail: result.failureCount,
+      unknown: result.unknownCount, remaining: result.unsubmittedCount,
+    }), {
+      title: t('knowledge.batchPublish'),
+      type: uncertain || result.failureCount ? 'error' : 'success',
+    });
+  };
+
   const handleBatchPublish = async () => {
     if (selectedIds.size === 0) return;
     // 只发布处于可发布状态的条目
@@ -309,7 +321,7 @@ const KnowledgeView: React.FC<KnowledgeViewProps> = ({ onRefresh, idTitleMap: id
     setBatchLoading(true);
     try {
       const result = await api.knowledgeBatchPublish(publishableIds);
-      notify(t('knowledge.batchPublishResult', { success: result.successCount, fail: result.failureCount }), { title: t('knowledge.batchPublish') });
+      showPublicationResult(result);
       setSelectedIds(new Set());
       refresh();
     } catch (err: unknown) {
@@ -319,22 +331,22 @@ const KnowledgeView: React.FC<KnowledgeViewProps> = ({ onRefresh, idTitleMap: id
     }
   };
 
-  /** 快速批量发布所有可自动通过的待审核条目 */
+  /** 确认时明确本次扫描范围，后续只发布确认过的条目。 */
   const handleBatchPublishAutoApprovable = async () => {
     setBatchLoading(true);
     try {
-      // 拉取所有 pending 条目，筛选 auto_approvable
       const result = await api.knowledgeList({ lifecycle: 'pending', limit: 500 });
-      const autoIds = (result.data || []).filter((e: KnowledgeEntry) => e.autoApprovable).map((e: KnowledgeEntry) => e.id);
+      const autoIds = result.data.filter(isQuickPublishCandidate).map(e => e.id);
+      const scope = { count: autoIds.length, scanned: result.data.length, total: result.pagination.total };
       if (autoIds.length === 0) {
-        notify(t('knowledge.noAutoApprovable'), { title: t('knowledge.noPublishable') });
+        notify(t('knowledge.noAutoApprovable', scope), { title: t('knowledge.noPublishable'), type: 'info' });
         return;
       }
-      if (!window.confirm(t('recipeEditor.retrievalPublishConfirm'))) {
+      if (!window.confirm(t('knowledge.quickPublishConfirm', scope))) {
         return;
       }
-      const pub = await api.knowledgeBatchPublish(autoIds);
-      notify(t('knowledge.autoPublishResult', { count: pub.successCount }), { title: t('knowledge.batchPublishComplete') });
+      const pub = await api.knowledgeBatchPublish(autoIds, true);
+      showPublicationResult(pub);
       refresh();
     } catch (err: unknown) {
       notify(getErrorMessage(err, t('knowledge.batchPublishFailed')), { title: t('common.operationFailed'), type: 'error' });
@@ -628,7 +640,7 @@ const KnowledgeView: React.FC<KnowledgeViewProps> = ({ onRefresh, idTitleMap: id
                         {entry.reasoning?.confidence != null ? `${Math.round(entry.reasoning.confidence * 100)}%` : '—'}
                       </span>
                       {/* Auto-approvable 标记 */}
-                      {entry.autoApprovable && entry.lifecycle === 'pending' && (
+                      {isQuickPublishCandidate(entry) && (
                         <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-cyan-50 text-cyan-600 border border-cyan-200">
                           <Zap size={9} />{t('knowledge.autoApprovable')}
                         </span>

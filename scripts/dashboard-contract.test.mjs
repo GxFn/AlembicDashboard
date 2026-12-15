@@ -2199,6 +2199,74 @@ async function withStagingReviewAdapter(handler, run) {
   }
 }
 
+test('quick publication omits failed reviews, revoked flags and entries outside pending', async () => {
+  const { isQuickPublishCandidate } = await importTranspiled('src/api/knowledge.ts');
+  const ready = { lifecycle: 'pending', autoApprovable: true };
+  assert.equal(isQuickPublishCandidate(ready), true);
+  assert.equal(isQuickPublishCandidate({ ...ready, stats: { stagingReview: { outcome: 'pass' } } }), true);
+  assert.equal(isQuickPublishCandidate({ ...ready, stats: { stagingReview: { outcome: 'fail' } } }), false);
+  assert.equal(isQuickPublishCandidate({ ...ready, autoApprovable: false }), false);
+  assert.equal(isQuickPublishCandidate({ ...ready, lifecycle: 'staging' }), false);
+});
+
+test('publication sends only confirmed IDs in bounded batches and preserves manual requests', async () => {
+  const { knowledgeApi } = await importTranspiled('src/api/knowledge.ts');
+  for (const size of [0, 1, 100, 101, 500, 501]) {
+    const ids = Array.from({ length: size }, (_, i) => `id-${i}`);
+    await withStagingReviewAdapter(
+      ({ body }) => ({ data: { data: { published: body.ids.map(id => ({ id })), failed: [] } } }),
+      async (_, requests) => {
+        const result = await knowledgeApi.knowledgeBatchPublish(ids, true);
+        assert.equal(result.successCount, size);
+        assert.equal(result.failureCount, 0);
+        assert.equal(requests.length, Math.ceil(size / 100));
+        assert.deepEqual(requests.flatMap(request => request.body.ids), ids);
+        for (const request of requests) {
+          assert.equal(request.url, '/knowledge/batch-publish');
+          assert.equal(request.body.confirmed, true);
+          assert.equal(request.body.autoApprovableOnly, true);
+          assert.ok(request.body.ids.length <= 100);
+        }
+      },
+    );
+  }
+  await withStagingReviewAdapter(
+    () => ({ data: { data: { published: [{ id: 'one' }], failed: [{ id: 'two', error: 'conflict' }] } } }),
+    async (_, requests) => {
+      const result = await knowledgeApi.knowledgeBatchPublish(['one', 'two']);
+      assert.deepEqual(requests[0].body, { ids: ['one', 'two'], confirmed: true });
+      assert.equal(result.successCount, 1);
+      assert.equal(result.failureCount, 1);
+    },
+  );
+});
+
+test('publication stops at an uncertain batch and retains the confirmed subset without retries', async () => {
+  const { knowledgeApi } = await importTranspiled('src/api/knowledge.ts');
+  for (const failure of ['transport', 'missing', 'unknown']) {
+    const ids = Array.from({ length: 201 }, (_, i) => String(i));
+    await withStagingReviewAdapter(({ body }) => {
+      if (body.ids[0] === '0') {
+        return { data: { data: { published: body.ids.map(id => ({ id })), failed: [] } } };
+      }
+      if (failure === 'transport') return { throw: new Error('timeout') };
+      if (failure === 'missing') return { data: { data: { published: [], failed: [] } } };
+      return { data: { data: {
+        published: body.ids.slice(2).map(id => ({ id })),
+        failed: [{ id: '100', code: 'KNOWLEDGE_WRITE_RECEIPT_UNAVAILABLE' }, { id: '101', error: 'revoked' }],
+        unknownCount: 1, requiresReadback: true,
+      } } };
+    }, async (_, requests) => {
+      const result = await knowledgeApi.knowledgeBatchPublish(ids, true);
+      assert.equal(requests.length, 2);
+      assert.equal(result.successCount, failure === 'unknown' ? 198 : 100);
+      assert.equal(result.failureCount, failure === 'unknown' ? 1 : 0);
+      assert.equal(result.unknownCount, failure === 'unknown' ? 1 : 100);
+      assert.equal(result.unsubmittedCount, 1);
+    });
+  }
+});
+
 function stagingReviewHttpError(status, code, message) {
   return { response: { status, data: { success: false, error: { message, code } } } };
 }

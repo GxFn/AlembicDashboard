@@ -4,6 +4,7 @@
  */
 
 import { http } from './client';
+import { getErrorMessage } from '../utils/error';
 import { cloneRecipeWireSnapshot } from './recipeReviewer';
 import type {
   RecipeIndexGenerationDryRun,
@@ -34,6 +35,20 @@ type RawKnowledgeRecord = Partial<KnowledgeEntry> & {
   status?: string;
   version?: string;
 };
+
+// 兼容旧数据中退回待审后仍保留的推荐标记。最终资格由服务端在写入前判断。
+export function isQuickPublishCandidate(entry: KnowledgeEntry): boolean {
+  return entry.lifecycle === 'pending' && entry.autoApprovable === true && entry.stats?.stagingReview?.outcome !== 'fail';
+}
+
+// 与主仓 BatchPublishBody 的单批上限一致。只处理这次确认过的 ID。
+const PUBLISH_BATCH_SIZE = 100;
+interface PublishReceipt {
+  published: KnowledgeEntry[];
+  failed: Array<{ id: string; error: string; code?: string }>;
+  unknownCount?: number;
+  requiresReadback?: boolean;
+}
 
 /** V3 KnowledgeEntry → 前端 Recipe 视图类型 */
 export function toRecipe(r: RawKnowledgeRecord): Recipe {
@@ -295,9 +310,51 @@ export const knowledgeApi = {
   },
 
   /** 批量发布 */
-  async knowledgeBatchPublish(ids: string[]): Promise<{ published: KnowledgeEntry[]; failed: Array<{ id: string; error: string }>; successCount: number; failureCount: number }> {
-    const res = await http.post('/knowledge/batch-publish', { ids, confirmed: true });
-    return res.data?.data || { published: [], failed: [], successCount: 0, failureCount: 0 };
+  async knowledgeBatchPublish(ids: string[], autoApprovableOnly = false) {
+    const confirmed = [...new Set(ids)];
+    const published: KnowledgeEntry[] = [];
+    const failed: PublishReceipt['failed'] = [];
+    let unknownCount = 0;
+    let unsubmittedCount = 0;
+    for (let offset = 0; offset < confirmed.length; offset += PUBLISH_BATCH_SIZE) {
+      const batch = confirmed.slice(offset, offset + PUBLISH_BATCH_SIZE);
+      try {
+        const res = await http.post<{ data: PublishReceipt }>('/knowledge/batch-publish', {
+          ids: batch, confirmed: true, ...(autoApprovableOnly ? { autoApprovableOnly: true } : {}),
+        });
+        const receipt = res.data?.data;
+        if (!Array.isArray(receipt?.published) || !Array.isArray(receipt?.failed)) {
+          throw new Error('Missing knowledge batch receipt');
+        }
+        const returned = new Set([...receipt.published, ...receipt.failed].map(item => item.id));
+        if (returned.size !== batch.length || receipt.published.length + receipt.failed.length !== batch.length ||
+            !batch.every(id => returned.has(id))) {
+          throw new Error('Incomplete knowledge batch receipt');
+        }
+        // 服务端将缺少回执的记录也计入 failed，展示时需单列。停止后续批次，不自动重试。
+        const missing = receipt.failed.filter(item => item.code === 'KNOWLEDGE_WRITE_RECEIPT_UNAVAILABLE').length;
+        unknownCount = receipt.unknownCount ?? missing;
+        if (!Number.isInteger(unknownCount) || unknownCount < missing || unknownCount > receipt.failed.length ||
+            (receipt.requiresReadback && !unknownCount)) {
+          throw new Error('Inconsistent knowledge batch receipt');
+        }
+        published.push(...receipt.published);
+        failed.push(...receipt.failed);
+        if (unknownCount > 0) {
+          unsubmittedCount = confirmed.length - offset - batch.length;
+          break;
+        }
+      } catch (err: unknown) {
+        console.warn('Knowledge publication interrupted. Check the current lifecycle before retrying.', getErrorMessage(err));
+        unknownCount = batch.length;
+        unsubmittedCount = confirmed.length - offset - batch.length;
+        break;
+      }
+    }
+    return {
+      published, failed, successCount: published.length, unknownCount, unsubmittedCount,
+      failureCount: confirmed.length - published.length - unknownCount - unsubmittedCount,
+    };
   },
 
   /** 批量删除 */

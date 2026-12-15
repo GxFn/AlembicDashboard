@@ -2161,3 +2161,283 @@ test('Candidates cold-start stays unavailable without legacy or replacement netw
   assert.match(zh, /emptyHint: '冷启动入口当前不可用/);
   assert.match(en, /emptyHint: 'Cold start is currently unavailable/);
 });
+
+// ═══════════════════════════════════════════════════════
+//  Staging Recipe review (candidates page)
+// ═══════════════════════════════════════════════════════
+// The three staging-review endpoints are not in the Alembic route contract table, so their
+// request/response shapes are declared locally in src/api/stagingReview.ts. These tests drive the
+// real api functions through the shared axios instance with a capturing adapter (no network), and
+// pin the UI wiring by source text because this repository has no UI test runner.
+
+async function withStagingReviewAdapter(handler, run) {
+  const { http } = await importTranspiled('src/api/client.ts');
+  const stagingReview = await importTranspiled('src/api/stagingReview.ts');
+  const requests = [];
+  const previousAdapter = http.defaults.adapter;
+  const previousWarn = console.warn;
+  console.warn = () => {};
+  http.defaults.adapter = async (config) => {
+    const request = {
+      method: config.method,
+      url: config.url,
+      params: config.params ?? null,
+      body: typeof config.data === 'string' ? JSON.parse(config.data) : config.data ?? null,
+    };
+    requests.push(request);
+    const reply = await handler(request);
+    if (reply.throw) {
+      throw reply.throw;
+    }
+    return { data: reply.data, status: reply.status ?? 200, statusText: 'OK', headers: {}, config };
+  };
+  try {
+    return await run(stagingReview, requests);
+  } finally {
+    http.defaults.adapter = previousAdapter;
+    console.warn = previousWarn;
+  }
+}
+
+function stagingReviewHttpError(status, code, message) {
+  return { response: { status, data: { success: false, error: { message, code } } } };
+}
+
+function localeSectionKeys(source, sectionName) {
+  const start = source.indexOf(`\n  ${sectionName}: {`);
+  assert.ok(start >= 0, `locale section ${sectionName} must exist`);
+  const end = source.indexOf('\n  },', start);
+  const body = source.slice(start, end);
+  return [...body.matchAll(/^\s{4}([A-Za-z0-9_]+):/gm)].map((match) => match[1]).sort();
+}
+
+test('staging review API wires queue, verdict submit, and file read endpoints without sending reviewer', async () => {
+  await withStagingReviewAdapter(
+    (request) => {
+      if (request.url === '/knowledge/staging-review-queue') {
+        return {
+          data: {
+            success: true,
+            data: {
+              count: 2,
+              queue: [
+                { id: 'older', title: 'Older', whenClause: 'w', doClause: 'd', dontClause: 'n', coreCode: 'c', sources: ['src/a.ts:10'], stagingDeadline: 1000 },
+                { id: 'newer', title: 'Newer', whenClause: '', doClause: '', dontClause: '', coreCode: '', sources: ['src/b.ts'], stagingDeadline: 0 },
+                { title: 'no id is dropped' },
+              ],
+            },
+          },
+        };
+      }
+      if (request.url?.endsWith('/staging-review')) {
+        return { data: { success: true, data: { id: 'older', outcome: request.body.outcome, recorded: true } } };
+      }
+      if (request.url === '/commands/files/read') {
+        return { data: { success: true, data: { content: 'line1\nline2' } } };
+      }
+      return { throw: new Error(`unexpected request ${request.url}`) };
+    },
+    async ({ stagingReviewApi }, requests) => {
+      const queue = await stagingReviewApi.getStagingReviewQueue();
+      assert.deepEqual(queue.queue.map((item) => item.id), ['older', 'newer'], 'queue order comes from the endpoint (oldest first)');
+      assert.equal(queue.count, 2);
+
+      const pass = await stagingReviewApi.submitStagingReview('older', { outcome: 'pass', notes: '' });
+      assert.deepEqual(pass, { status: 'recorded', id: 'older', outcome: 'pass' });
+      const fail = await stagingReviewApi.submitStagingReview('older', { outcome: 'fail', notes: 'wrong source' });
+      assert.equal(fail.status, 'recorded');
+
+      const file = await stagingReviewApi.readProjectFile('src/a.ts');
+      assert.deepEqual(file, { status: 'ok', content: 'line1\nline2' });
+
+      const [queueRequest, passRequest, failRequest, fileRequest] = requests;
+      assert.equal(queueRequest.method, 'get');
+      assert.equal(passRequest.method, 'post');
+      assert.equal(passRequest.url, '/knowledge/older/staging-review');
+      assert.deepEqual(passRequest.body, { outcome: 'pass' });
+      assert.deepEqual(failRequest.body, { outcome: 'fail', notes: 'wrong source' });
+      for (const request of [passRequest, failRequest]) {
+        assert.equal(Object.hasOwn(request.body, 'reviewer'), false, 'Dashboard must not send reviewer');
+      }
+      assert.equal(fileRequest.method, 'get');
+      assert.deepEqual(fileRequest.params, { path: 'src/a.ts' });
+    },
+  );
+
+  const generated = read('src/generated/api-types.ts');
+  assert.match(generated, /stagingReview\?: \{\s*outcome: 'pass' \| 'fail';\s*reviewer\?: string;\s*notes\?: string;\s*reviewedAt: number;\s*\}/);
+  const apiIndex = read('src/api/index.ts');
+  assert.match(apiIndex, /\.\.\.stagingReviewApi/);
+});
+
+test('staging review status, verdict read-back, and source refs normalize from server data', async () => {
+  const {
+    parseSourceRef,
+    stagingReviewStatusOf,
+    stagingReviewSubjectFromEntry,
+    stagingReviewVerdictOf,
+  } = await importTranspiled('src/api/stagingReview.ts');
+
+  const verdict = { outcome: 'fail', reviewer: 'http-request', notes: 'n', reviewedAt: 1700000000000 };
+  assert.equal(stagingReviewStatusOf('staging', null), 'pending-review');
+  assert.equal(stagingReviewStatusOf('staging', { ...verdict, outcome: 'pass' }), 'pass');
+  assert.equal(stagingReviewStatusOf('staging', verdict), 'fail');
+  assert.equal(stagingReviewStatusOf('pending', null), null, 'non-staging entries without a verdict show no review status');
+
+  assert.deepEqual(stagingReviewVerdictOf({ stats: { stagingReview: verdict } }), verdict);
+  assert.equal(stagingReviewVerdictOf({ stats: {} }), null);
+
+  assert.deepEqual(parseSourceRef('src/a.ts:10'), { raw: 'src/a.ts:10', path: 'src/a.ts', line: 10 });
+  assert.deepEqual(parseSourceRef('src/repository/order/OrderRepository.ts'), {
+    raw: 'src/repository/order/OrderRepository.ts',
+    path: 'src/repository/order/OrderRepository.ts',
+    line: null,
+  });
+  assert.deepEqual(parseSourceRef('src/a.ts:10-20'), { raw: 'src/a.ts:10-20', path: 'src/a.ts:10-20', line: null }, 'other shapes are kept as a path and shown as-is');
+
+  const subject = stagingReviewSubjectFromEntry({
+    id: 'k1', title: 'T', lifecycle: 'staging', whenClause: 'w', doClause: 'd', dontClause: 'n', coreCode: 'c',
+    language: 'ts', reasoning: { sources: ['src/a.ts:3'] }, stagingDeadline: 42, stats: { stagingReview: verdict },
+  });
+  assert.deepEqual(subject.sources, ['src/a.ts:3']);
+  assert.equal(subject.stagingDeadline, 42);
+  assert.deepEqual(subject.verdict, verdict, 'read-back comes from stats.stagingReview, not browser storage');
+
+  const candidates = read('src/components/Views/CandidatesView.tsx');
+  const panel = read('src/components/Views/StagingReviewPanel.tsx');
+  assert.match(candidates, /api\.getStagingReviewQueue\(\)/);
+  assert.match(candidates, /<StagingReviewStatusBadge status=\{candReviewStatus\} \/>/);
+  assert.match(candidates, /data-staging-review-pending-list/);
+  assert.match(candidates, /reviewQueue\.items\.map\(\(item\) =>/, 'pending-only list renders the queue items in endpoint order');
+  assert.match(candidates, /items: prev\.items\.filter\(item => item\.id !== id\)/, 'a recorded entry leaves the pending-only set without a page refresh');
+  assert.match(candidates, /setReviewOverrides\(prev => \(\{ \.\.\.prev, \[id\]: verdict \}\)\)/);
+  assert.match(panel, /api\.submitStagingReview\(subject\.id, \{ outcome, notes \}\)/);
+  assert.match(panel, /api\.readProjectFile\(location\.path\)/);
+  assert.match(panel, /data-highlighted-line/);
+  assert.match(panel, /container\.scrollTop =/);
+  assert.match(panel, /whenClause[\s\S]*doClause[\s\S]*dontClause[\s\S]*coreCode/);
+  assert.match(panel, /stagingReview\.deadline/);
+  assert.match(panel, /verdict\.reviewer/);
+  assert.match(panel, /verdict\.reviewedAt/);
+  assert.doesNotMatch(panel + candidates, /localStorage|sessionStorage/);
+});
+
+test('staging review source read failures are classified per reference without blocking the panel', async () => {
+  await withStagingReviewAdapter(
+    (request) => {
+      const path = request.params?.path;
+      if (path === '../outside.ts') {
+        return { throw: stagingReviewHttpError(400, 'INVALID_FILE_PATH', 'Invalid path') };
+      }
+      if (path === 'src/gone.ts') {
+        return { throw: stagingReviewHttpError(404, 'NOT_FOUND', 'File not found') };
+      }
+      return { throw: stagingReviewHttpError(500, 'INTERNAL', 'boom') };
+    },
+    async ({ stagingReviewApi }) => {
+      assert.equal((await stagingReviewApi.readProjectFile('../outside.ts')).kind, 'invalid-path');
+      assert.equal((await stagingReviewApi.readProjectFile('src/gone.ts')).kind, 'not-found');
+      assert.equal((await stagingReviewApi.readProjectFile('src/x.ts')).kind, 'failed');
+    },
+  );
+  const panel = read('src/components/Views/StagingReviewPanel.tsx');
+  assert.match(panel, /const SourceRefView: React\.FC/, 'each reference loads in its own component');
+  assert.match(panel, /stagingReview\.sourceReadFailed', \{ path: location\.path \}/);
+  assert.match(panel, /locations\.map\(\(location, index\) => \(\s*<SourceRefView/);
+});
+
+// ── The seven behaviors without real-environment test steps (one assertion each) ──
+
+test('staging review behavior 1: the panel explains a verdict only takes effect at the staging deadline', () => {
+  const panel = read('src/components/Views/StagingReviewPanel.tsx');
+  assert.match(panel, /data-staging-review-effect-note[\s\S]{0,80}t\('stagingReview\.effectNote'\)/);
+  assert.match(read('src/i18n/locales/zh.ts'), /effectNote: '结论不会立即改变条目的生命周期，要到暂存截止时间才生效：不通过的退回待审核，通过的照常晋级。'/);
+  assert.match(read('src/i18n/locales/en.ts'), /effectNote: 'A verdict does not change the entry lifecycle right away\. It takes effect at the staging deadline/);
+});
+
+test('staging review behavior 2: notes over 500 characters cannot be submitted and the limit is shown', async () => {
+  const { STAGING_REVIEW_NOTES_MAX, canSubmitStagingReview } = await importTranspiled('src/api/stagingReview.ts');
+  assert.equal(STAGING_REVIEW_NOTES_MAX, 500);
+  const base = { lifecycle: 'staging', outcome: 'fail', submitting: false };
+  assert.equal(canSubmitStagingReview({ ...base, notes: 'x'.repeat(500) }), true);
+  assert.equal(canSubmitStagingReview({ ...base, notes: 'x'.repeat(501) }), false);
+  assert.equal(canSubmitStagingReview({ ...base, notes: '字'.repeat(501) }), false);
+  const panel = read('src/components/Views/StagingReviewPanel.tsx');
+  assert.match(panel, /disabled=\{!canSubmit\}/);
+  assert.match(panel, /t\('stagingReview\.notesTooLong', \{ max: STAGING_REVIEW_NOTES_MAX, count: notesLength \}\)/);
+  assert.doesNotMatch(panel, /maxLength=/, 'a maxLength attribute would silently truncate pasted notes');
+});
+
+test('staging review behavior 3: a 409 NOT_IN_STAGING shows not-in-staging, refreshes the list, and never reports success', async () => {
+  await withStagingReviewAdapter(
+    () => ({ throw: stagingReviewHttpError(409, 'NOT_IN_STAGING', 'Entry is not in staging') }),
+    async ({ stagingReviewApi }) => {
+      const result = await stagingReviewApi.submitStagingReview('k1', { outcome: 'pass', notes: '' });
+      assert.equal(result.status, 'not-in-staging');
+    },
+  );
+  const panel = read('src/components/Views/StagingReviewPanel.tsx');
+  const notInStagingBranch = panel.slice(panel.indexOf("if (result.status === 'not-in-staging')"), panel.indexOf('// 网络或服务错误'));
+  assert.match(notInStagingBranch, /setMessage\(\{ kind: 'not-in-staging' \}\)/);
+  assert.match(notInStagingBranch, /onNotInStaging\(subject\.id\)/);
+  assert.doesNotMatch(notInStagingBranch, /submitSuccess|onRecorded|kind: 'success'/);
+  const candidates = read('src/components/Views/CandidatesView.tsx');
+  assert.match(candidates, /const handleReviewNotInStaging = [\s\S]{0,300}onRefresh\(\);/);
+  assert.match(read('src/i18n/locales/zh.ts'), /submitNotInStaging: '该条目已不在暂存期，结论没有记录'/);
+});
+
+test('staging review behavior 4: network or server failures show failure and keep notes and status', async () => {
+  await withStagingReviewAdapter(
+    (request) => (request.body?.notes === 'net'
+      ? { throw: new Error('Network Error') }
+      : { throw: stagingReviewHttpError(500, 'INTERNAL', 'server down') }),
+    async ({ stagingReviewApi }) => {
+      const network = await stagingReviewApi.submitStagingReview('k1', { outcome: 'fail', notes: 'net' });
+      assert.deepEqual([network.status, network.message], ['failed', 'Network Error']);
+      const server = await stagingReviewApi.submitStagingReview('k1', { outcome: 'fail', notes: 'srv' });
+      assert.deepEqual([server.status, server.httpStatus, server.message], ['failed', 500, 'server down']);
+    },
+  );
+  const panel = read('src/components/Views/StagingReviewPanel.tsx');
+  const handleSubmit = panel.slice(panel.indexOf('const handleSubmit = async'), panel.indexOf('return (\n    <section'));
+  const failedBranch = handleSubmit.slice(handleSubmit.indexOf('// 网络或服务错误'));
+  assert.match(failedBranch, /setMessage\(\{ kind: 'failed', detail:/);
+  assert.doesNotMatch(failedBranch, /setNotes|setOutcome|onRecorded/, 'failure keeps the typed notes and the recorded status');
+});
+
+test('staging review behavior 5: after leaving staging the last verdict is shown read-only', async () => {
+  const { canEditStagingReview, canSubmitStagingReview, stagingReviewStatusOf } = await importTranspiled('src/api/stagingReview.ts');
+  const verdict = { outcome: 'fail', reviewer: null, notes: 'n', reviewedAt: 1 };
+  assert.equal(canEditStagingReview('pending'), false);
+  assert.equal(canSubmitStagingReview({ lifecycle: 'pending', outcome: 'pass', notes: '', submitting: false }), false);
+  assert.equal(stagingReviewStatusOf('pending', verdict), 'fail', 'rolled-back entries keep showing the last verdict');
+  const panel = read('src/components/Views/StagingReviewPanel.tsx');
+  assert.match(panel, /\{editable \? \(/);
+  assert.match(panel, /data-staging-review-readonly/);
+  const candidates = read('src/components/Views/CandidatesView.tsx');
+  assert.match(candidates, /showReviewPanel = reviewSubject\.lifecycle === 'staging' \|\| reviewSubject\.verdict !== null/);
+  assert.match(candidates, /data-staging-review-card-notes/);
+});
+
+test('staging review behavior 6: explanatory empty states for no staging entries and no pending entries', () => {
+  const candidates = read('src/components/Views/CandidatesView.tsx');
+  assert.match(candidates, /data-staging-review-empty=\{stagingCount === 0 \? 'no-staging' : 'no-pending'\}/);
+  assert.match(candidates, /stagingCount === 0 \? t\('stagingReview\.emptyNoStaging'\) : t\('stagingReview\.emptyNoPending'\)/);
+  assert.match(candidates, /stagingCount === 0 \? t\('stagingReview\.emptyNoStagingHint'\) : t\('stagingReview\.emptyNoPendingHint'\)/);
+});
+
+test('staging review behavior 7: every review-area string has zh and en copy', () => {
+  const zhKeys = localeSectionKeys(read('src/i18n/locales/zh.ts'), 'stagingReview');
+  const enKeys = localeSectionKeys(read('src/i18n/locales/en.ts'), 'stagingReview');
+  assert.ok(zhKeys.length > 0);
+  assert.deepEqual(enKeys, zhKeys, 'zh and en stagingReview sections must define the same keys');
+  const used = new Set();
+  for (const file of ['src/components/Views/StagingReviewPanel.tsx', 'src/components/Views/CandidatesView.tsx']) {
+    for (const match of read(file).matchAll(/'stagingReview\.([A-Za-z0-9_]+)'/g)) {
+      used.add(match[1]);
+    }
+  }
+  for (const key of used) {
+    assert.ok(zhKeys.includes(key), `stagingReview.${key} is used but missing from the locales`);
+  }
+});

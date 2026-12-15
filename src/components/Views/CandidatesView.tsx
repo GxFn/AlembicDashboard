@@ -1,8 +1,15 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
-import { FileSearch, Box, Trash2, Edit3, Layers, Copy, Brain, Inbox, Clock, Code2, CheckCircle2, BarChart3, ArrowUpDown, Rocket, Loader2, Globe, RefreshCw, RotateCcw } from 'lucide-react';
+import { FileSearch, Box, Trash2, Edit3, Layers, Copy, Brain, Inbox, Clock, Code2, CheckCircle2, BarChart3, ArrowUpDown, Rocket, Loader2, Globe, RefreshCw, RotateCcw, ClipboardCheck, Filter, FileCode2 } from 'lucide-react';
 import { useDrawerWide } from '../../hooks/useDrawerWide';
 import { ProjectData, KnowledgeEntry, Recipe } from '../../types';
-import api from '../../api';
+import api, {
+  stagingReviewStatusOf,
+  stagingReviewSubjectFromEntry,
+  stagingReviewSubjectFromQueueItem,
+  stagingReviewVerdictOf,
+} from '../../api';
+import type { StagingReviewQueueItem, StagingReviewSubject, StagingReviewVerdict } from '../../api';
+import StagingReviewPanel, { StagingReviewStatusBadge } from './StagingReviewPanel';
 import { notify } from '../../utils/notification';
 import { categoryConfigs } from '../../constants';
 import CodeBlock from '../Shared/LazyCodeBlock';
@@ -203,6 +210,72 @@ const CandidatesView: React.FC<CandidatesViewProps> = ({
     sort: 'score-desc' as 'score-desc' | 'score-asc' | 'confidence-desc' | 'default',
   });
 
+  /* ── 暂存复核状态 ──
+   * - 已记结论的唯一来源是条目自身的 stats.stagingReview；reviewOverrides 只保存本页刚提交成功、
+   *   尚未随列表刷新回来的结论，让卡片状态不刷新页面即可更新。列表数据刷新后清空，以服务端为准。
+   * - 待复核集合以复核队列接口为准（沿用其最旧优先的顺序）；提交成功后本地把该条目移出队列。
+   */
+  const [pendingReviewOnly, setPendingReviewOnly] = useState(false);
+  const [reviewOverrides, setReviewOverrides] = useState<Record<string, StagingReviewVerdict>>({});
+  const [reviewQueue, setReviewQueue] = useState<
+    { status: 'loading' } | { status: 'ok'; items: StagingReviewQueueItem[] } | { status: 'error'; message: string }
+  >({ status: 'loading' });
+
+  const loadReviewQueue = useCallback(async () => {
+    setReviewQueue({ status: 'loading' });
+    try {
+      const result = await api.getStagingReviewQueue();
+      setReviewQueue({ status: 'ok', items: result.queue });
+    } catch (err: unknown) {
+      console.warn('[stagingReview] review queue load failed', err);
+      setReviewQueue({ status: 'error', message: getErrorMessage(err, t('stagingReview.unknownError')) });
+    }
+  }, [t]);
+
+  useEffect(() => {
+    // 候选列表每次刷新（含 409 后的刷新）都重读队列，并丢弃本地覆盖，回到服务端结论。
+    setReviewOverrides({});
+    void loadReviewQueue();
+  }, [data?.candidates, loadReviewQueue]);
+
+  /** 全部候选条目（跨分组）及其所在分组，供“只看待复核”与抽屉查找。 */
+  const candidateIndex = useMemo(() => {
+    const byId = new Map<string, { entry: KnowledgeEntry; targetName: string }>();
+    for (const [targetName, group] of Object.entries(data?.candidates ?? {})) {
+      for (const entry of group.items) {
+        byId.set(entry.id, { entry, targetName });
+      }
+    }
+    return byId;
+  }, [data?.candidates]);
+
+  const stagingCount = useMemo(
+    () => [...candidateIndex.values()].filter(({ entry }) => entry.lifecycle === 'staging').length,
+    [candidateIndex],
+  );
+
+  const reviewVerdictOf = (entry: KnowledgeEntry): StagingReviewVerdict | null =>
+    reviewOverrides[entry.id] ?? stagingReviewVerdictOf(entry);
+
+  const reviewSubjectOf = (entry: KnowledgeEntry): StagingReviewSubject => ({
+    ...stagingReviewSubjectFromEntry(entry),
+    verdict: reviewVerdictOf(entry),
+  });
+
+  const handleReviewRecorded = (id: string, verdict: StagingReviewVerdict) => {
+    setReviewOverrides(prev => ({ ...prev, [id]: verdict }));
+    setReviewQueue(prev => (prev.status === 'ok' ? { status: 'ok', items: prev.items.filter(item => item.id !== id) } : prev));
+  };
+
+  const handleReviewNotInStaging = (id: string) => {
+    console.warn('[stagingReview] entry left staging before submit; refreshing candidates and queue', { id });
+    if (onRefresh) {
+      onRefresh();
+    } else {
+      void loadReviewQueue();
+    }
+  };
+
   const candidateEntries = data?.candidates ? Object.entries(data.candidates) : [];
   const sortedEntries = sortTargetNames(candidateEntries, isShellTarget, isSilentTarget, isPendingTarget);
   const targetNames = sortedEntries.map(([name]) => name);
@@ -336,8 +409,35 @@ const CandidatesView: React.FC<CandidatesViewProps> = ({
         </div>
       </div>
 
+      {/* ── 暂存复核栏：计数 + 只看待复核 ── */}
+      {data && (
+        <div className="shrink-0 flex flex-wrap items-center gap-2 bg-[var(--bg-surface)] border border-blue-500/20 rounded-xl px-3 py-2 mb-3 shadow-sm" data-staging-review-bar>
+          <ClipboardCheck size={16} className="text-blue-600 dark:text-blue-400" />
+          <span className="text-sm font-bold text-[var(--fg-primary)]">{t('stagingReview.barTitle')}</span>
+          <span className="text-[11px] text-[var(--fg-muted)]">
+            {t('stagingReview.barSummary', {
+              staging: stagingCount,
+              pending: reviewQueue.status === 'ok' ? reviewQueue.items.length : '…',
+            })}
+          </span>
+          <button
+            type="button"
+            aria-pressed={pendingReviewOnly}
+            onClick={() => { setPendingReviewOnly(prev => !prev); setExpandedId(null); }}
+            className={`ml-auto flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors ${
+              pendingReviewOnly
+                ? 'bg-blue-600 text-white border-blue-600'
+                : 'text-blue-600 dark:text-blue-400 bg-blue-500/10 border-blue-500/20 hover:bg-blue-500/20'
+            }`}
+          >
+            <Filter size={12} />
+            {pendingReviewOnly ? t('stagingReview.filterShowAll') : t('stagingReview.filterPendingOnly')}
+          </button>
+        </div>
+      )}
+
       {/* ── Target 切换标签栏 ── */}
-      {candidateEntries.length > 0 && (
+      {!pendingReviewOnly && candidateEntries.length > 0 && (
         <div className="shrink-0 bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-xl px-3 py-2 mb-3 shadow-sm">
           <div className="flex items-center gap-1.5 flex-wrap">
             {targetNames.map((targetName) => {
@@ -373,7 +473,62 @@ const CandidatesView: React.FC<CandidatesViewProps> = ({
 
       {/* ── 内容区域 ── */}
       <div className="flex-1 overflow-y-auto pr-1 pb-6">
-        {(!data?.candidates || Object.keys(data.candidates).length === 0) && !isBootstrapping && (
+        {/* ── 只看待复核：集合与顺序完全取自复核队列接口 ── */}
+        {pendingReviewOnly && (
+          <div className="space-y-2" data-staging-review-pending-list>
+            {reviewQueue.status === 'loading' && (
+              <div className="flex items-center gap-2 px-4 py-6 text-xs text-[var(--fg-muted)]">
+                <Loader2 size={14} className="animate-spin" />
+                {t('stagingReview.queueLoading')}
+              </div>
+            )}
+            {reviewQueue.status === 'error' && (
+              <div role="alert" className="flex flex-wrap items-center gap-3 px-4 py-4 rounded-xl border border-red-500/30 bg-red-500/5 text-xs text-red-700 dark:text-red-400">
+                <span>{t('stagingReview.queueFailed', { message: reviewQueue.message })}</span>
+                <button type="button" onClick={() => { void loadReviewQueue(); }} className="px-2.5 py-1 rounded-md border border-red-500/30 font-bold hover:bg-red-500/10">
+                  {t('stagingReview.retry')}
+                </button>
+              </div>
+            )}
+            {reviewQueue.status === 'ok' && reviewQueue.items.length === 0 && (
+              <div className="h-56 flex flex-col items-center justify-center bg-[var(--bg-surface)] rounded-2xl border border-dashed border-[var(--border-default)] text-center px-6" data-staging-review-empty={stagingCount === 0 ? 'no-staging' : 'no-pending'}>
+                <ClipboardCheck size={28} className="text-[var(--fg-muted)] mb-3" />
+                <p className="text-sm font-medium text-[var(--fg-secondary)]">
+                  {stagingCount === 0 ? t('stagingReview.emptyNoStaging') : t('stagingReview.emptyNoPending')}
+                </p>
+                <p className="mt-2 text-xs max-w-sm leading-relaxed text-[var(--fg-muted)]">
+                  {stagingCount === 0 ? t('stagingReview.emptyNoStagingHint') : t('stagingReview.emptyNoPendingHint')}
+                </p>
+              </div>
+            )}
+            {reviewQueue.status === 'ok' && reviewQueue.items.map((item) => {
+              const known = candidateIndex.get(item.id);
+              const deadline = item.stagingDeadline ? new Date(item.stagingDeadline).toLocaleString() : t('stagingReview.noDeadline');
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setExpandedId(item.id)}
+                  data-staging-review-queue-item={item.id}
+                  className={`w-full text-left bg-[var(--bg-surface)] rounded-xl border px-4 py-3 hover:shadow-md transition-all ${
+                    expandedId === item.id ? 'ring-2 ring-blue-300 border-blue-300' : 'border-[var(--border-default)] hover:border-[var(--border-emphasis)]'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <StagingReviewStatusBadge status="pending-review" />
+                    {known && <span className="text-[10px] text-[var(--fg-muted)]">{dimensionLabel(known.targetName, t)}</span>}
+                    <span className="text-[10px] text-[var(--fg-muted)] flex items-center gap-1"><Clock size={10} />{t('stagingReview.deadline')}：{deadline}</span>
+                    <span className="text-[10px] text-[var(--fg-muted)] flex items-center gap-1"><FileCode2 size={10} />{t('stagingReview.sourcesTitle', { count: item.sources.length })}</span>
+                  </div>
+                  <p className="mt-1 font-bold text-sm text-[var(--fg-primary)] line-clamp-1">{item.title || item.id}</p>
+                  {item.whenClause && <p className="text-xs text-[var(--fg-secondary)] line-clamp-1">{item.whenClause}</p>}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {!pendingReviewOnly && (!data?.candidates || Object.keys(data.candidates).length === 0) && !isBootstrapping && (
           <div className="h-72 flex flex-col items-center justify-center bg-[var(--bg-surface)] rounded-2xl border border-dashed border-[var(--border-default)] text-[var(--fg-muted)]">
             <div className="w-16 h-16 rounded-2xl bg-[var(--bg-subtle)] flex items-center justify-center mb-4">
               <Inbox size={32} className="text-[var(--fg-muted)]" />
@@ -429,7 +584,7 @@ const CandidatesView: React.FC<CandidatesViewProps> = ({
         )}
 
         {/* Bootstrap 进行中且无候选内容时，显示等待提示 */}
-        {(!data?.candidates || Object.keys(data.candidates).length === 0) && isBootstrapping && (
+        {!pendingReviewOnly && (!data?.candidates || Object.keys(data.candidates).length === 0) && isBootstrapping && (
           <div className="h-72 flex flex-col items-center justify-center bg-[var(--bg-surface)] rounded-2xl border border-dashed border-violet-500/30 text-[var(--fg-muted)]">
             <div className="w-16 h-16 rounded-2xl bg-violet-500/10 flex items-center justify-center mb-4">
               <Loader2 size={32} className="text-violet-400 animate-spin" />
@@ -441,7 +596,7 @@ const CandidatesView: React.FC<CandidatesViewProps> = ({
           </div>
         )}
 
-        {data && effectiveTarget && sortedEntries
+        {!pendingReviewOnly && data && effectiveTarget && sortedEntries
           .filter(([name]) => name === effectiveTarget)
           .map(([targetName, group]) => {
             const isShell = isShellTarget(targetName);
@@ -560,6 +715,8 @@ const CandidatesView: React.FC<CandidatesViewProps> = ({
                     const candDimension = candidateDimensionKey(cand);
                     const candCatCfg = categoryConfigs[candDimension || cand.category || ''] || categoryConfigs['All'] || {};
                     const candCategoryLabel = candidateCategoryLabel(cand, t);
+                    const candVerdict = reviewVerdictOf(cand);
+                    const candReviewStatus = stagingReviewStatusOf(cand.lifecycle, candVerdict);
 
 
 
@@ -585,6 +742,7 @@ const CandidatesView: React.FC<CandidatesViewProps> = ({
                                   })()}
                                   {candCategoryLabel}
                                 </span>
+                                {candReviewStatus && <StagingReviewStatusBadge status={candReviewStatus} />}
                                 {cand.knowledgeType && (
                                   <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 border border-indigo-500/20">
                                     {cand.knowledgeType}
@@ -610,6 +768,13 @@ const CandidatesView: React.FC<CandidatesViewProps> = ({
 
                               {/* 摘要 */}
                               <p className="text-xs text-[var(--fg-secondary)] line-clamp-2 leading-relaxed">{cand.description || ''}</p>
+
+                              {/* 最后一次复核备注（离开暂存期的条目同样回显） */}
+                              {candVerdict?.notes && (
+                                <p className="mt-1 text-[11px] text-[var(--fg-muted)] line-clamp-1" data-staging-review-card-notes>
+                                  {t('stagingReview.notesLabel')}：{candVerdict.notes}
+                                </p>
+                              )}
                             </div>
 
                             {/* 右：置信度环 + 操作 */}
@@ -757,23 +922,39 @@ const CandidatesView: React.FC<CandidatesViewProps> = ({
       </div>
 
       {/* ═══ 详情侧面板（抽屉） ═══ */}
-      {expandedId && effectiveTarget && data?.candidates?.[effectiveTarget] && (() => {
-        const allItems = data.candidates[effectiveTarget].items;
-        const rawCand = allItems.find(c => c.id === expandedId);
-        if (!rawCand) return null;
-        const cand = rawCand;
+      {expandedId && data && (() => {
+        /*
+         * 抽屉的导航列表：
+         *  - 只看待复核：复核队列（顺序取自接口）；队列条目在本地候选里找不到时，只用队列数据渲染复核面板。
+         *  - 全部候选：当前分组的条目（原有行为）。
+         * 提交成功后条目会移出队列，此时退回按 id 在全部候选中查找，抽屉保持打开以便看到新状态。
+         */
+        const navIds: string[] = pendingReviewOnly
+          ? (reviewQueue.status === 'ok' ? reviewQueue.items.map(item => item.id) : [])
+          : (effectiveTarget && data.candidates?.[effectiveTarget] ? data.candidates[effectiveTarget].items.map(item => item.id) : []);
+        const known = candidateIndex.get(expandedId) ?? null;
+        const queueItem = reviewQueue.status === 'ok' ? reviewQueue.items.find(item => item.id === expandedId) ?? null : null;
+        const cand = known?.entry ?? null;
+        const drawerTarget = known?.targetName ?? null;
+        const reviewSubject: StagingReviewSubject | null = cand
+          ? reviewSubjectOf(cand)
+          : queueItem ? stagingReviewSubjectFromQueueItem(queueItem) : null;
+        if (!reviewSubject) return null;
+        const showReviewPanel = reviewSubject.lifecycle === 'staging' || reviewSubject.verdict !== null;
 
-        const currentIndex = allItems.findIndex(c => c.id === expandedId);
+        const currentIndex = navIds.indexOf(expandedId);
+        const navTotal = currentIndex >= 0 ? navIds.length : 1;
+        const navIndex = currentIndex >= 0 ? currentIndex : 0;
         const hasPrev = currentIndex > 0;
-        const hasNext = currentIndex < allItems.length - 1;
-        const goToPrev = () => { if (hasPrev) { setExpandedId(allItems[currentIndex - 1].id); } };
-        const goToNext = () => { if (hasNext) { setExpandedId(allItems[currentIndex + 1].id); } };
+        const hasNext = currentIndex >= 0 && currentIndex < navIds.length - 1;
+        const goToPrev = () => { if (hasPrev) { setExpandedId(navIds[currentIndex - 1]); } };
+        const goToNext = () => { if (hasNext) { setExpandedId(navIds[currentIndex + 1]); } };
 
-        const r = cand.reasoning;
-        const candDimension = candidateDimensionKey(cand);
-        const candCatCfg = categoryConfigs[candDimension || cand.category || ''] || categoryConfigs['All'] || {};
-        const srcInfo = getSourceLabelInfo(cand.source);
-        const sourceLabel = formatSourceLabel(cand.source, t);
+        const r = cand?.reasoning;
+        const candDimension = cand ? candidateDimensionKey(cand) : '';
+        const candCatCfg = categoryConfigs[candDimension || cand?.category || ''] || categoryConfigs['All'] || {};
+        const srcInfo = getSourceLabelInfo(cand?.source);
+        const sourceLabel = formatSourceLabel(cand?.source, t);
 
         return (
           <PageOverlay className="z-30 flex justify-end" onClick={() => { setExpandedId(null); }}>
@@ -782,20 +963,20 @@ const CandidatesView: React.FC<CandidatesViewProps> = ({
             <Drawer.Panel size={drawerWide ? 'lg' : 'md'}>
               {/* ── 面板头部 ── */}
               <Drawer.Header
-                title={cand.title}
-                leading={
+                title={cand?.title ?? reviewSubject.title}
+                leading={cand && drawerTarget && (
                   <button
-                    onClick={() => { handleDeleteCandidate(effectiveTarget!, cand.id); setExpandedId(null); }}
+                    onClick={() => { handleDeleteCandidate(drawerTarget, cand.id); setExpandedId(null); }}
                     title={t('common.delete')}
                     className="p-1.5 text-[var(--fg-muted)] hover:text-red-500 rounded-md transition-colors opacity-30 hover:opacity-100 shrink-0"
                   >
                     <Trash2 size={14} />
                   </button>
-                }
+                )}
               >
                 <Drawer.Nav
-                  currentIndex={currentIndex}
-                  total={allItems.length}
+                  currentIndex={navIndex}
+                  total={navTotal}
                   onPrev={goToPrev}
                   onNext={goToNext}
                   hasPrev={hasPrev}
@@ -814,6 +995,17 @@ const CandidatesView: React.FC<CandidatesViewProps> = ({
               {/* ── 面板内容 ── */}
               <Drawer.Body>
 
+                {/* 0. 暂存复核：断言、截止时间与生效说明、引用源码、结论表单 / 只读回显 */}
+                {showReviewPanel && (
+                  <StagingReviewPanel
+                    key={reviewSubject.id}
+                    subject={reviewSubject}
+                    onRecorded={handleReviewRecorded}
+                    onNotInStaging={handleReviewNotInStaging}
+                  />
+                )}
+
+                {cand && (<>
                 {/* 1–2. Badges + Metadata + Tags */}
                 <DrawerMeta
                   badges={(() => {
@@ -875,13 +1067,15 @@ const CandidatesView: React.FC<CandidatesViewProps> = ({
                 <DrawerContent.Rationale label={t('candidates.rationale')} text={cand.content?.rationale} />
                 <DrawerContent.Headers label={t('candidates.headers')} headers={cand.headers} />
                 <DrawerContent.Steps label={t('recipes.steps')} steps={cand.content?.steps} />
+                </>)}
               </Drawer.Body>
 
               {/* ── 面板底部操作栏 ── */}
+              {cand && drawerTarget && (
               <Drawer.Footer className="justify-end">
                 <div className="flex items-center gap-2">
                   <button
-                    onClick={() => { onAuditCandidate(cand, effectiveTarget!); setExpandedId(null); }}
+                    onClick={() => { onAuditCandidate(cand, drawerTarget); setExpandedId(null); }}
                     className="flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold text-blue-600 bg-blue-50 hover:bg-blue-100 border border-blue-200 transition-colors"
                   >
                     <Edit3 size={14} /> {t('candidates.approveAndSave')}
@@ -907,6 +1101,7 @@ const CandidatesView: React.FC<CandidatesViewProps> = ({
                   )}
                 </div>
               </Drawer.Footer>
+              )}
             </Drawer.Panel>
           </PageOverlay>
         );

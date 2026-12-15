@@ -24,6 +24,7 @@ import { projectScopeApi } from './projectScope';
 import { projectsApi } from './projects';
 import { searchApi } from './search';
 import { skillsApi } from './skills';
+import { stagingReviewApi } from './stagingReview';
 
 export const api = {
   ...fetchDataApi,
@@ -40,6 +41,7 @@ export const api = {
   ...skillsApi,
   ...authApi,
   ...evolutionApi,
+  ...stagingReviewApi,
 };
 
 export default api;
@@ -77,6 +79,23 @@ export {
 } from './guard';
 export { normalizeRuntimeBoundary } from './fetchData';
 export { buildModuleScanViewModel, normalizeModuleScanProjectResult } from './moduleScan';
+// 暂存复核：三个未登记进路由契约表的接口，形状在 stagingReview.ts 本地声明。
+export {
+  STAGING_REVIEW_NOTES_MAX,
+  canEditStagingReview,
+  canSubmitStagingReview,
+  classifySourceFileReadError,
+  classifyStagingReviewSubmitError,
+  isStagingReviewNotesWithinLimit,
+  normalizeStagingReviewQueueResponse,
+  normalizeStagingReviewVerdict,
+  parseSourceRef,
+  stagingReviewNotesLength,
+  stagingReviewStatusOf,
+  stagingReviewSubjectFromEntry,
+  stagingReviewSubjectFromQueueItem,
+  stagingReviewVerdictOf,
+} from './stagingReview';
 
 /* ── named 恒等出口（类型 50） ───────────────────────── */
 export type {
@@ -146,6 +165,18 @@ export type {
   ModelReasoning,
 } from './ai';
 export type { SkillInfo } from './skills';
+export type {
+  SourceFileReadFailureKind,
+  SourceFileReadResult,
+  SourceRefLocation,
+  StagingReviewOutcome,
+  StagingReviewQueue,
+  StagingReviewQueueItem,
+  StagingReviewStatus,
+  StagingReviewSubject,
+  StagingReviewSubmitResult,
+  StagingReviewVerdict,
+} from './stagingReview';
 export type {
   ModuleScanBatchOutcome,
   ModuleScanError,
